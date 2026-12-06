@@ -37,3 +37,7 @@ test('rejects unknown project versions and invalid drawing data', () => {
     }), /invalid drawing data/);
   }
 });
+
+test('temporary branch protection verification', () => {
+  assert.fail('Intentional failure to verify the required CI checks');
+});

@@ -1,16 +1,42 @@
-import { blankProject, drawStroke, grades, minZoom, maxZoom, validateProject } from './sketch.js';
+import { blankProject, grades, minZoom, maxZoom, validateProject } from './sketch.js';
 import type { Grade, Ink, Point, Project, Stroke, Tool, View } from './sketch.js';
 import { openRecovery, readRecovery, writeRecovery } from './recovery.js';
+import type { RecoveryCheckpoint } from './recovery.js';
+import { SketchRenderer } from './rendering.js';
 
 declare global {
   interface Window {
-    __TAURI__?: { core: { invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> } };
+    __TAURI__?: {
+      core: { invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> };
+      event: { listen(event: string, handler: (event: { payload: unknown }) => void): Promise<() => void> };
+    };
   }
 }
 
+type Position = [number, number];
+type NativePressureSample = {
+  phase: 'down' | 'move';
+  time: number;
+  pressure: number;
+  eraser: boolean;
+};
+type PendingPressure = {
+  point: Point;
+  phase: NativePressureSample['phase'];
+  time: number;
+  bestDistance: number;
+};
 type Gesture =
-  | { id: number; stroke: Stroke }
-  | { id: number; stroke?: undefined; start: [number, number]; view: View };
+  | { id: number; stroke: Stroke; startedAt: number; pressurePoints: PendingPressure[] }
+  | { id: number; stroke?: undefined; start: Position; view: View };
+
+function isNativePressureSample(payload: unknown): payload is NativePressureSample {
+  if (typeof payload !== 'object' || payload === null) return false;
+  const { phase, time, pressure, eraser } = payload as Record<string, unknown>;
+  return (phase === 'down' || phase === 'move') && typeof time === 'number' && Number.isFinite(time) &&
+    typeof pressure === 'number' && pressure >= 0 && pressure <= 1 && typeof eraser === 'boolean';
+}
+
 type ProjectFile = { name: string; contents: string };
 
 function byId<T extends HTMLElement = HTMLElement>(id: string): T {
@@ -19,17 +45,10 @@ function byId<T extends HTMLElement = HTMLElement>(id: string): T {
   return element as T;
 }
 
-function drawingContext(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
-  const context = canvas.getContext('2d');
-  if (!context) throw new Error('Canvas 2D is unavailable.');
-  return context;
-}
-
 const desktop = window.__TAURI__?.core;
 const canvas = byId<HTMLCanvasElement>('canvas');
-const ctx = drawingContext(canvas);
-const committed = document.createElement('canvas');
-const committedCtx = drawingContext(committed);
+const zoom = byId('zoom');
+const updateDialog = byId<HTMLDialogElement>('update-dialog');
 const settings: Record<Tool, { thickness: number; opacity?: number }> = {
   brush: { thickness: 18, opacity: 70 },
   pen: { thickness: 4, opacity: 100 },
@@ -38,6 +57,7 @@ const settings: Record<Tool, { thickness: number; opacity?: number }> = {
 };
 
 let project = blankProject();
+const renderer = new SketchRenderer(canvas, project);
 let tool: Tool = 'pencil';
 let color: Ink = 'black';
 let name = 'Untitled';
@@ -45,37 +65,61 @@ let dirty = false;
 let notice = '';
 let recoveryFailed = false;
 let db: IDBDatabase | undefined;
+let savedRecovery: { strokes: Stroke[]; checkpoint: RecoveryCheckpoint } | undefined;
+let recoveryPending = false;
+let recoveryWrite: Promise<void> | undefined;
 let ready = false;
 let spaceHeld = false;
 let gesture: Gesture | undefined;
 let frame: number | undefined;
-let cacheInvalid = true;
 let viewTimer: ReturnType<typeof setTimeout> | undefined;
+let navigationTimer: ReturnType<typeof setTimeout> | undefined;
 let projectIO = false;
-let pixelRatio = 1;
+let checkingForUpdates = false;
+let availableUpdate: string | null = null;
+let useNativePressure = false;
+const nativePressure: NativePressureSample[] = [];
+let pendingEnd: { id: number; position: Position } | undefined;
 
 function updateStatus() {
-  byId('status').textContent = [
+  const status = byId('status');
+  const message = [
     name + (dirty ? ' · Unsaved changes' : ''),
     notice,
     recoveryFailed ? 'Browser recovery unavailable. Use Save As to keep your work.' : ''
   ].filter(Boolean).join(' · ');
+  if (status.textContent !== message) status.textContent = message;
 }
 
 function persist() {
   clearTimeout(viewTimer);
   viewTimer = undefined;
-  if (!db) return;
-  // IndexedDB snapshots values when put is called and orders writes to this store.
-  writeRecovery(db, { project, dirty, name }).then(() => {
-    if (recoveryFailed) {
-      recoveryFailed = false;
+  const database = db;
+  if (!database) return;
+  recoveryPending = true;
+  recoveryWrite ??= Promise.resolve().then(() => flushRecovery(database));
+  return recoveryWrite;
+}
+
+async function flushRecovery(database: IDBDatabase) {
+  while (recoveryPending) {
+    recoveryPending = false;
+    const strokes = project.strokes;
+    const previous = savedRecovery?.strokes === strokes ? savedRecovery.checkpoint : undefined;
+    try {
+      // Only advance the checkpoint after the entire transaction commits.
+      const checkpoint = await writeRecovery(database, { project, dirty, name }, previous);
+      savedRecovery = { strokes, checkpoint };
+      if (recoveryFailed) {
+        recoveryFailed = false;
+        updateStatus();
+      }
+    } catch {
+      recoveryFailed = true;
       updateStatus();
     }
-  }).catch(() => {
-    recoveryFailed = true;
-    updateStatus();
-  });
+  }
+  recoveryWrite = undefined;
 }
 
 function updateControls() {
@@ -94,55 +138,46 @@ function updateControls() {
   byId('grade-control').hidden = tool !== 'pencil';
 }
 
-function requestDraw(invalidate = false) {
-  cacheInvalid ||= invalidate;
+function requestDraw() {
   if (frame === undefined) frame = requestAnimationFrame(render);
 }
 
-function setViewTransform(context: CanvasRenderingContext2D) {
-  const { x, y, scale } = project.view;
-  context.setTransform(pixelRatio * scale, 0, 0, pixelRatio * scale, x * pixelRatio, y * pixelRatio);
+function requestNavigationDraw() {
+  clearTimeout(navigationTimer);
+  navigationTimer = setTimeout(finishNavigation, 100);
+  requestDraw();
+}
+
+function finishNavigation() {
+  clearTimeout(navigationTimer);
+  navigationTimer = undefined;
+  requestDraw();
 }
 
 function render() {
+  applyNativePressure();
+  commitPendingEnd();
   frame = undefined;
-  if (cacheInvalid) {
-    committedCtx.resetTransform();
-    committedCtx.clearRect(0, 0, committed.width, committed.height);
-    setViewTransform(committedCtx);
-    for (const stroke of project.strokes) drawStroke(committedCtx, stroke);
-    cacheInvalid = false;
-  }
-  ctx.resetTransform();
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  ctx.drawImage(committed, 0, 0);
-  if (gesture?.stroke) {
-    setViewTransform(ctx);
-    drawStroke(ctx, gesture.stroke);
-  }
-  byId('zoom').textContent = Math.round(project.view.scale * 100) + '%';
+  if (renderer.render(gesture?.stroke, navigationTimer !== undefined)) requestDraw();
+  const percent = Math.round(project.view.scale * 100) + '%';
+  if (zoom.textContent !== percent) zoom.textContent = percent;
 }
 
 function resize() {
-  pixelRatio = window.devicePixelRatio || 1;
-  const { width, height } = canvas.getBoundingClientRect();
-  canvas.width = committed.width = Math.max(1, Math.round(width * pixelRatio));
-  canvas.height = committed.height = Math.max(1, Math.round(height * pixelRatio));
-  requestDraw(true);
+  if (renderer.resize()) requestDraw();
 }
 
-function localPoint(event: PointerEvent | WheelEvent, bounds = canvas.getBoundingClientRect()): [number, number] {
+function localPoint(event: Pick<PointerEvent, 'clientX' | 'clientY'>, bounds = canvas.getBoundingClientRect()): Position {
   return [event.clientX - bounds.left, event.clientY - bounds.top];
 }
 
-function sample(stroke: Stroke, event: PointerEvent, bounds?: DOMRect) {
-  const [x, y] = localPoint(event, bounds);
+function sample(stroke: Stroke, [x, y]: Position, pressure: number) {
   const view = project.view;
-  const pressure = event.pointerType === 'pen' ? event.pressure : 0.5;
-  const points = stroke.points;
   const point: Point = [(x - view.x) / view.scale, (y - view.y) / view.scale, pressure];
-  const last = points.at(-1);
-  if (!last || !point.every((value, index) => value === last[index])) points.push(point);
+  const last = stroke.points.at(-1);
+  if (last && point.every((value, index) => value === last[index])) return;
+  stroke.points.push(point);
+  return point;
 }
 
 function updateCursor() {
@@ -150,15 +185,13 @@ function updateCursor() {
   canvas.classList.toggle('panning', Boolean(gesture && !gesture.stroke));
 }
 
-canvas.addEventListener('pointerdown', event => {
-  const physicalEraser = event.pointerType === 'pen' && (event.button === 5 || Boolean(event.buttons & 32));
-  if (!ready || projectIO || gesture || (event.button !== 0 && !physicalEraser)) return;
-  event.preventDefault();
-  canvas.setPointerCapture(event.pointerId);
+function startGesture(id: number, position: Position, pressure: number, eraser: boolean, startedAt: number): boolean {
+  if (!ready || projectIO || gesture) return false;
   if (spaceHeld) {
-    gesture = { id: event.pointerId, start: localPoint(event), view: { ...project.view } };
+    gesture = { id, start: position, view: { ...project.view } };
   } else {
-    const activeTool = physicalEraser ? 'eraser' : tool;
+    if (navigationTimer !== undefined) finishNavigation();
+    const activeTool = eraser ? 'eraser' : tool;
     const stroke: Stroke = {
       tool: activeTool,
       color,
@@ -167,54 +200,138 @@ canvas.addEventListener('pointerdown', event => {
       opacity: (settings[activeTool].opacity ?? 100) / 100,
       points: []
     };
-    gesture = { id: event.pointerId, stroke };
-    sample(stroke, event);
+    gesture = { id, stroke, startedAt, pressurePoints: [] };
+    sample(stroke, position, pressure);
   }
   updateCursor();
   requestDraw();
-});
+  return true;
+}
 
-canvas.addEventListener('pointermove', event => {
-  if (gesture?.id !== event.pointerId) return;
+function moveGesture(id: number, position: Position, pressure: number, event: PointerEvent) {
+  if (gesture?.id !== id) return;
   if (gesture.stroke) {
-    const bounds = canvas.getBoundingClientRect();
-    const samples = event.getCoalescedEvents?.();
-    for (const item of samples?.length ? samples : [event]) sample(gesture.stroke, item, bounds);
+    trackPressure(event, sample(gesture.stroke, position, pressure), 'move');
     requestDraw();
   } else {
-    const [x, y] = localPoint(event);
-    project.view.x = gesture.view.x + x - gesture.start[0];
-    project.view.y = gesture.view.y + y - gesture.start[1];
-    requestDraw(true);
+    project.view.x = gesture.view.x + position[0] - gesture.start[0];
+    project.view.y = gesture.view.y + position[1] - gesture.start[1];
+    requestNavigationDraw();
   }
-});
+}
 
-function finishGesture(event: Pick<PointerEvent, 'pointerId'>, commit: boolean) {
-  if (gesture?.id !== event.pointerId) return;
+function finishGesture(id: number, commit: boolean, position?: Position) {
+  if (gesture?.id !== id) return;
   const { stroke } = gesture;
-  if (stroke && commit && event instanceof PointerEvent) {
+  pendingEnd = undefined;
+  if (stroke && commit && position) {
     const last = stroke.points[stroke.points.length - 1];
-    const [x, y] = localPoint(event);
-    const view = project.view;
-    const end: Point = [(x - view.x) / view.scale, (y - view.y) / view.scale, last[2]];
-    if (end[0] !== last[0] || end[1] !== last[1]) stroke.points.push(end);
+    sample(stroke, position, last[2]);
   }
   gesture = undefined;
   if (stroke && commit) {
     project.strokes.push(stroke);
-    if (!cacheInvalid) drawStroke(committedCtx, stroke);
     dirty = true;
     notice = '';
     updateStatus();
   }
+  if (!stroke) finishNavigation();
   if (!stroke || commit) persist();
   updateCursor();
   requestDraw();
+  showAvailableUpdate();
 }
 
-canvas.addEventListener('pointerup', event => finishGesture(event, true));
-canvas.addEventListener('pointercancel', event => finishGesture(event, false));
-canvas.addEventListener('lostpointercapture', event => finishGesture(event, false));
+function browserPressure(event: PointerEvent): number {
+  return event.pointerType === 'pen' ? event.pressure : 0.5;
+}
+
+function eventTime(event: PointerEvent): number {
+  return performance.timeOrigin + event.timeStamp;
+}
+
+function trackPressure(event: PointerEvent, point: Point | undefined, phase: NativePressureSample['phase']) {
+  if (!gesture?.stroke || !point || !useNativePressure ||
+      (event.pointerType !== 'mouse' && event.pointerType !== 'pen')) return;
+  gesture.pressurePoints.push({
+    point,
+    phase,
+    time: eventTime(event),
+    bestDistance: phase === 'down' ? 8 : 24
+  });
+}
+
+function applyNativePressure() {
+  if (!gesture?.stroke || !gesture.pressurePoints.length) return;
+  const { stroke, startedAt, pressurePoints } = gesture;
+  // AppKit and the DOM arrive on separate queues. Only update pressure on
+  // nearby browser samples and always leave their recorded positions alone.
+  for (const point of pressurePoints) {
+    for (const native of nativePressure) {
+      if (native.phase !== point.phase || native.time < startedAt - 8) continue;
+      const distance = Math.abs(native.time - point.time);
+      if (distance >= point.bestDistance) continue;
+      point.point[2] = native.pressure;
+      point.bestDistance = distance;
+      if (native.eraser && stroke.tool !== 'eraser') {
+        stroke.tool = 'eraser';
+        stroke.thickness = settings.eraser.thickness;
+        stroke.opacity = 1;
+      }
+    }
+  }
+  const cutoff = performance.timeOrigin + performance.now() - 80;
+  gesture.pressurePoints = pressurePoints.filter(point => point.time >= cutoff);
+}
+
+function commitPendingEnd() {
+  if (pendingEnd) finishGesture(pendingEnd.id, true, pendingEnd.position);
+}
+
+canvas.addEventListener('pointerdown', event => {
+  if (pendingEnd) {
+    applyNativePressure();
+    commitPendingEnd();
+  }
+  const eraser = event.pointerType === 'pen' && (event.button === 5 || Boolean(event.buttons & 32));
+  if (event.button !== 0 && !eraser) return;
+  if (startGesture(event.pointerId, localPoint(event), browserPressure(event), eraser, eventTime(event))) {
+    trackPressure(event, gesture?.stroke?.points[0], 'down');
+    event.preventDefault();
+    canvas.setPointerCapture(event.pointerId);
+  }
+});
+
+canvas.addEventListener('pointermove', event => {
+  if (gesture?.id !== event.pointerId || pendingEnd) return;
+  const bounds = canvas.getBoundingClientRect();
+  const samples = gesture.stroke ? event.getCoalescedEvents?.() : undefined;
+  for (const item of samples?.length ? samples : [event]) {
+    moveGesture(event.pointerId, localPoint(item, bounds), browserPressure(item), item);
+  }
+});
+
+canvas.addEventListener('pointerup', event => {
+  if (gesture?.id !== event.pointerId) return;
+  const position = localPoint(event);
+  if (gesture.stroke && useNativePressure) {
+    pendingEnd = { id: event.pointerId, position };
+    requestDraw();
+  } else {
+    finishGesture(event.pointerId, true, position);
+  }
+});
+canvas.addEventListener('pointercancel', event => finishGesture(event.pointerId, false));
+canvas.addEventListener('lostpointercapture', event => {
+  if (pendingEnd?.id !== event.pointerId) finishGesture(event.pointerId, false);
+});
+
+function handleNativePressure(payload: unknown) {
+  if (!isNativePressureSample(payload)) return;
+  nativePressure.push(payload);
+  if (nativePressure.length > 128) nativePressure.shift();
+  if (gesture?.stroke) requestDraw();
+}
 
 window.addEventListener('keydown', event => {
   if (event.code !== 'Space' || (event.target as Element | null)?.closest?.('button, input, select, textarea, [contenteditable]')) return;
@@ -229,6 +346,13 @@ window.addEventListener('keyup', event => {
 });
 window.addEventListener('blur', () => {
   spaceHeld = false;
+  if (pendingEnd) {
+    applyNativePressure();
+    commitPendingEnd();
+  } else if (gesture) {
+    finishGesture(gesture.id, false);
+  }
+  nativePressure.length = 0;
   updateCursor();
 });
 
@@ -239,17 +363,18 @@ canvas.addEventListener('wheel', event => {
   const [x, y] = localPoint(event);
   const multiplier = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1;
   const scale = Math.max(minZoom, Math.min(maxZoom, view.scale * Math.exp(-event.deltaY * multiplier * 0.0015)));
+  if (scale === view.scale) return;
   const ratio = scale / view.scale;
   project.view = { x: x - (x - view.x) * ratio, y: y - (y - view.y) * ratio, scale };
-  requestDraw(true);
+  requestNavigationDraw();
   clearTimeout(viewTimer);
   viewTimer = setTimeout(persist, 150);
 }, { passive: false });
 
-byId('zoom').addEventListener('click', () => {
+zoom.addEventListener('click', () => {
   if (!ready || projectIO || gesture) return;
   project.view = blankProject().view;
-  requestDraw(true);
+  finishNavigation();
   persist();
 });
 
@@ -279,12 +404,13 @@ function canReplace() {
 }
 
 function replaceProject(next: Project, nextName: string) {
-  if (gesture) finishGesture({ pointerId: gesture.id }, false);
+  if (gesture) finishGesture(gesture.id, false);
   project = next;
+  renderer.loadProject(project);
   name = nextName;
   dirty = false;
   notice = '';
-  requestDraw(true);
+  finishNavigation();
   updateStatus();
   persist();
 }
@@ -305,12 +431,13 @@ function reportFileError(action: 'open' | 'save', error: unknown): void {
   updateStatus();
 }
 
-byId('new').addEventListener('click', () => {
-  if (!projectIO && !gesture && canReplace()) replaceProject(blankProject(), 'Untitled');
-});
+function newProject() {
+  if (ready && !projectIO && !gesture && canReplace()) replaceProject(blankProject(), 'Untitled');
+}
+
 const fileInput = byId<HTMLInputElement>('file');
-byId('open').addEventListener('click', async () => {
-  if (projectIO || gesture) return;
+async function chooseProject() {
+  if (!ready || projectIO || gesture) return;
   if (!desktop) {
     fileInput.click();
     return;
@@ -322,9 +449,10 @@ byId('open').addEventListener('click', async () => {
   } catch (error) {
     reportFileError('open', error);
   } finally {
-    projectIO = false;
+    finishProjectIO();
   }
-});
+}
+
 fileInput.addEventListener('change', async () => {
   const file = fileInput.files?.[0];
   fileInput.value = '';
@@ -335,18 +463,26 @@ fileInput.addEventListener('change', async () => {
   } catch (error) {
     reportFileError('open', error);
   } finally {
-    projectIO = false;
+    finishProjectIO();
   }
 });
 
-byId('save').addEventListener('click', async () => {
-  if (projectIO || gesture) return;
+async function saveProject() {
+  if (!ready || projectIO || gesture) return;
   projectIO = true;
+  try {
+    await writeProjectFile();
+  } finally {
+    finishProjectIO();
+  }
+}
+
+async function writeProjectFile(): Promise<boolean> {
   try {
     const contents = JSON.stringify(project);
     if (desktop) {
       const filename = await desktop.invoke<string | null>('save_project', { name, contents });
-      if (!filename) return;
+      if (!filename) return false;
       name = projectName(filename);
       notice = 'Saved.';
     } else {
@@ -362,12 +498,93 @@ byId('save').addEventListener('click', async () => {
     dirty = false;
     updateStatus();
     persist();
+    return true;
   } catch (error) {
     reportFileError('save', error);
+    return false;
+  }
+}
+
+function finishProjectIO() {
+  projectIO = false;
+  showAvailableUpdate();
+}
+
+function showAvailableUpdate() {
+  if (!availableUpdate || !ready || projectIO || gesture) return;
+  projectIO = true;
+  byId('update-description').textContent = dirty
+    ? 'Sketch ' + availableUpdate + ' is ready. Save your drawing before Sketch restarts.'
+    : 'Sketch ' + availableUpdate + ' is ready. Install it and restart Sketch?';
+  updateDialog.returnValue = 'later';
+  updateDialog.showModal();
+}
+
+async function checkForUpdates(manual: boolean) {
+  if (!desktop || checkingForUpdates || availableUpdate || projectIO) return;
+  checkingForUpdates = true;
+  if (manual) {
+    notice = 'Checking for updates…';
+    updateStatus();
+  }
+  try {
+    availableUpdate = await desktop.invoke<string | null>('check_update');
+    if (availableUpdate) {
+      if (manual && notice === 'Checking for updates…') {
+        notice = '';
+        updateStatus();
+      }
+      showAvailableUpdate();
+    } else if (manual) {
+      notice = 'Sketch is up to date.';
+      updateStatus();
+    }
+  } catch (error) {
+    if (manual) {
+      notice = 'Could not check for updates. ' + String(error);
+      updateStatus();
+    }
   } finally {
-    projectIO = false;
+    checkingForUpdates = false;
+  }
+}
+
+async function installUpdate(version: string) {
+  if (!desktop) {
+    finishProjectIO();
+    return;
+  }
+  try {
+    if (dirty && !(await writeProjectFile())) {
+      finishProjectIO();
+      return;
+    }
+    await persist();
+    notice = 'Installing Sketch ' + version + '…';
+    updateStatus();
+    await desktop.invoke('install_update', { version });
+  } catch (error) {
+    notice = 'Could not install the update. ' + String(error);
+    updateStatus();
+    finishProjectIO();
+  }
+}
+
+updateDialog.addEventListener('close', () => {
+  const version = availableUpdate;
+  availableUpdate = null;
+  if (version && updateDialog.returnValue === 'install') {
+    void installUpdate(version);
+  } else {
+    finishProjectIO();
   }
 });
+
+const projectActions = { new: newProject, open: chooseProject, save: saveProject };
+const projectButtons = byId('project-buttons');
+for (const [id, action] of Object.entries(projectActions)) {
+  byId(id).addEventListener('click', action);
+}
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && viewTimer !== undefined && ready) persist();
@@ -378,14 +595,43 @@ updateControls();
 updateStatus();
 
 async function initialize() {
+  if (window.__TAURI__) {
+    try {
+      await window.__TAURI__.event.listen('project-menu', ({ payload }) => {
+        if (payload === 'new' || payload === 'open' || payload === 'save') {
+          void projectActions[payload]();
+        } else if (payload === 'check-for-updates') {
+          void checkForUpdates(true);
+        }
+      });
+      projectButtons.hidden = true;
+    } catch (error) {
+      console.error('Could not connect the File menu', error);
+    }
+  }
+  if (desktop && window.__TAURI__) {
+    try {
+      if (await desktop.invoke<boolean>('native_pointer_available')) {
+        await window.__TAURI__.event.listen('canvas-pressure', ({ payload }) => {
+          handleNativePressure(payload);
+        });
+        useNativePressure = true;
+      }
+    } catch (error) {
+      console.error('Could not connect native tablet pressure', error);
+    }
+  }
   try {
     db = await openRecovery();
     const saved = await readRecovery(db);
     if (saved) {
-      project = validateProject(saved.project);
-      dirty = saved.dirty === true;
-      if (typeof saved.name === 'string' && saved.name) name = saved.name;
+      project = validateProject(saved.snapshot.project);
+      dirty = saved.snapshot.dirty === true;
+      if (typeof saved.snapshot.name === 'string' && saved.snapshot.name) name = saved.snapshot.name;
       notice = 'Recovered last sketch.';
+      renderer.loadProject(project);
+      const checkpoint = saved.checkpoint ?? await writeRecovery(db, { project, dirty, name });
+      savedRecovery = { strokes: project.strokes, checkpoint };
     }
   } catch {
     recoveryFailed = true;
@@ -393,7 +639,8 @@ async function initialize() {
     ready = true;
     for (const id of ['new', 'open', 'save']) byId<HTMLButtonElement>(id).disabled = false;
     updateStatus();
-    requestDraw(true);
+    requestDraw();
+    void checkForUpdates(false);
   }
 }
 

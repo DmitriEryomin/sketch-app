@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "tsc && node build-frontend.mjs",
+    "test": "npm run build && node --test tests/*.test.mjs",
     "typecheck": "tsc --noEmit",
     "tauri": "tauri"
   },

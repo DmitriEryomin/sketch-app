@@ -10,12 +10,12 @@
 <body>
   <header>
     <h1>Sketch</h1>
-    <div class="group" role="group" aria-label="Project">
+    <div id="project-buttons" class="group" role="group" aria-label="Project">
       <button id="new" disabled>New</button>
       <button id="open" disabled>Open</button>
       <button id="save" disabled>Save As</button>
-      <input id="file" type="file" accept=".sk,.json,application/json" hidden>
     </div>
+    <input id="file" type="file" accept=".sk,.json,application/json" hidden>
     <output id="status" role="status"></output>
   </header>
   <main>
@@ -42,5 +42,13 @@
       <button id="zoom" aria-label="Reset zoom and position" title="Reset zoom and position">100%</button>
     </footer>
   </main>
+  <dialog id="update-dialog" aria-labelledby="update-heading" aria-describedby="update-description">
+    <h2 id="update-heading">Update available</h2>
+    <p id="update-description"></p>
+    <form method="dialog">
+      <button value="later" autofocus>Later</button>
+      <button value="install">Install and Restart</button>
+    </form>
+  </dialog>
 </body>
 </html>

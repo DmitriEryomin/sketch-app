@@ -18,6 +18,22 @@ export type Stroke = {
   points: Point[];
 };
 export type Project = { version: 1; strokes: Stroke[]; view: View };
+export type Bounds = { left: number; top: number; right: number; bottom: number };
+
+export function strokeBounds({ points, thickness }: Stroke): Bounds {
+  let left = Infinity;
+  let top = Infinity;
+  let right = -Infinity;
+  let bottom = -Infinity;
+  for (const [x, y] of points) {
+    left = Math.min(left, x);
+    top = Math.min(top, y);
+    right = Math.max(right, x);
+    bottom = Math.max(bottom, y);
+  }
+  const radius = thickness / 2;
+  return { left: left - radius, top: top - radius, right: right + radius, bottom: bottom + radius };
+}
 
 export function blankProject(): Project {
   return { version: 1, strokes: [], view: { x: 0, y: 0, scale: 1 } };
@@ -72,27 +88,34 @@ function markStyle(stroke: Stroke, pressure: number): [number, number] {
 
 // Assemble translucent strokes on their own layer so adjoining segments share
 // coverage without darkening the drawing at every pointer sample.
-type Mark = { x: number; y: number; radius: number; alpha: number };
+type Mark = { x: number; y: number; radius: number; alpha: number; color: string };
 let translucentLayer: CanvasRenderingContext2D | undefined;
 
-function drawTranslucentStroke(ctx: CanvasRenderingContext2D, stroke: Stroke) {
+function drawTranslucentStroke(ctx: CanvasRenderingContext2D, stroke: Stroke, bounds: Bounds) {
   translucentLayer ??= document.createElement('canvas').getContext('2d') ?? undefined;
   if (!translucentLayer) throw new Error('Canvas 2D is unavailable.');
   const layer = translucentLayer;
-  const { width, height } = ctx.canvas;
-  if (layer.canvas.width !== width || layer.canvas.height !== height) {
-    layer.canvas.width = width;
-    layer.canvas.height = height;
+  const { left, top, right, bottom } = bounds;
+  const width = right - left;
+  const height = bottom - top;
+  if (layer.canvas.width < width || layer.canvas.width > ctx.canvas.width) {
+    layer.canvas.width = Math.min(ctx.canvas.width, Math.max(width, layer.canvas.width * 2));
+  }
+  if (layer.canvas.height < height || layer.canvas.height > ctx.canvas.height) {
+    layer.canvas.height = Math.min(ctx.canvas.height, Math.max(height, layer.canvas.height * 2));
   }
   layer.resetTransform();
   layer.clearRect(0, 0, width, height);
-  layer.setTransform(ctx.getTransform());
+  const { a, b, c, d, e, f } = ctx.getTransform();
+  layer.setTransform(a, b, c, d, e - left, f - top);
   layer.globalCompositeOperation = 'lighter';
 
   const points: Mark[] = [];
+  const ink = inks[stroke.color];
   for (const [x, y, pressure] of stroke.points) {
     const [radius, alpha] = markStyle(stroke, pressure);
-    const point = { x, y, radius, alpha };
+    const color = ink + Math.round(alpha * 255).toString(16).padStart(2, '0');
+    const point = { x, y, radius, alpha, color };
     const last = points.at(-1);
     if (last?.x === x && last.y === y) {
       if (alpha >= last.alpha) points[points.length - 1] = point;
@@ -100,17 +123,16 @@ function drawTranslucentStroke(ctx: CanvasRenderingContext2D, stroke: Stroke) {
       points.push(point);
     }
   }
-  const colorAt = (point: Mark) => inks[stroke.color] + Math.round(point.alpha * 255).toString(16).padStart(2, '0');
   const first = points[0];
-  const firstColor = colorAt(first);
+  const firstColor = first.color;
   if (points.length === 1) {
-    layer.fillStyle = colorAt(first);
+    layer.fillStyle = firstColor;
     layer.beginPath();
     layer.arc(first.x, first.y, first.radius, 0, Math.PI * 2);
     layer.fill();
   } else {
     const normals: [number, number][] = [];
-    const uniform = points.every(point => colorAt(point) === firstColor);
+    const uniform = points.every(point => point.color === firstColor);
     if (uniform) {
       layer.fillStyle = firstColor;
       layer.beginPath();
@@ -136,8 +158,8 @@ function drawTranslucentStroke(ctx: CanvasRenderingContext2D, stroke: Stroke) {
       const to = points[i];
       const [fx, fy] = edges[i - 1];
       const [tx, ty] = edges[i];
-      const startColor = colorAt(from);
-      const endColor = colorAt(to);
+      const startColor = from.color;
+      const endColor = to.color;
       if (!uniform) {
         layer.fillStyle = startColor;
         if (startColor !== endColor) {
@@ -168,13 +190,13 @@ function drawTranslucentStroke(ctx: CanvasRenderingContext2D, stroke: Stroke) {
   }
   ctx.save();
   ctx.resetTransform();
-  ctx.drawImage(layer.canvas, 0, 0);
+  ctx.drawImage(layer.canvas, 0, 0, width, height, left, top, width, height);
   ctx.restore();
 }
 
-export function drawStroke(ctx: CanvasRenderingContext2D, stroke: Stroke) {
+export function drawStroke(ctx: CanvasRenderingContext2D, stroke: Stroke, bounds: Bounds) {
   if (stroke.tool === 'brush' || stroke.tool === 'pencil') {
-    drawTranslucentStroke(ctx, stroke);
+    drawTranslucentStroke(ctx, stroke, bounds);
     return;
   }
   const erase = stroke.tool === 'eraser';

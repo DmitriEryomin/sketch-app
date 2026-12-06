@@ -53,3 +53,14 @@ canvas.pan-ready { cursor: grab; }
 canvas.panning { cursor: grabbing; }
 footer { justify-content: space-between; border-top: 1px solid #dcd8ce; font-size: .85rem; }
 #zoom { min-width: 4.4rem; }
+#update-dialog {
+  max-width: min(28rem, calc(100vw - 2rem));
+  color: inherit;
+  background: #f5f3ed;
+  border: 1px solid #dcd8ce;
+  border-radius: .6rem;
+  padding: 1.25rem;
+}
+#update-dialog::backdrop { background: #24231f55; }
+#update-dialog h2 { margin: 0; font-size: 1.15rem; }
+#update-dialog form { display: flex; justify-content: flex-end; gap: .5rem; }

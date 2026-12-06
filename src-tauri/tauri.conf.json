@@ -26,5 +26,11 @@
     "active": true,
     "targets": "all",
     "icon": ["icons/icon.png", "icons/icon.icns", "icons/icon.ico"]
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://github.com/DmitriEryomin/sketch-app/releases/latest/download/latest.json"],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEM4NzdGNENFMkI0NUQxMEEKUldRSzBVVXJ6dlIzeUNBa2VhNlVHTUl3RDRNb0NWSUhCYTRGaEJ1SGEvSUNKdjExU2hIOWRNNEkK"
+    }
   }
 }

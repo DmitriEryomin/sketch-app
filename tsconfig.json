@@ -8,5 +8,5 @@
     "outDir": "dist",
     "noEmitOnError": true
   },
-  "include": ["app.ts", "sketch.ts", "recovery.ts"]
+  "include": ["app.ts", "sketch.ts", "rendering.ts", "recovery.ts"]
 }

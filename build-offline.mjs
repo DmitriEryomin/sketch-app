@@ -1,8 +1,8 @@
 import { readFile, writeFile } from 'node:fs/promises';
 
 const read = name => readFile(new URL('dist/' + name, import.meta.url), 'utf8');
-const [page, styles, drawing, recovery, app] = await Promise.all(
-  ['index.html', 'style.css', 'sketch.js', 'recovery.js', 'app.js'].map(read)
+const [page, styles, drawing, rendering, recovery, app] = await Promise.all(
+  ['index.html', 'style.css', 'sketch.js', 'rendering.js', 'recovery.js', 'app.js'].map(read)
 );
 
 const stylesheet = '<link rel="stylesheet" href="style.css">';
@@ -12,7 +12,7 @@ if (!page.includes(stylesheet) || !page.includes(entry)) {
 }
 
 // Keep the local file self-contained so opening it needs no module requests.
-const scripts = [drawing, recovery, app].map(source =>
+const scripts = [drawing, rendering, recovery, app].map(source =>
   source.replace(/^import .+ from '\.\/[^']+';\r?\n/gm, '').replace(/^export /gm, '')
 ).join('\n');
 if (/^\s*(?:import|export)\b/m.test(scripts) || /<\/script/i.test(scripts)) {

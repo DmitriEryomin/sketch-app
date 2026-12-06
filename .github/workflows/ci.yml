@@ -14,9 +14,21 @@ concurrency:
 
 jobs:
   checks:
-    name: PR checks
-    runs-on: macos-15
+    name: PR checks (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macOS arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            bundle: app
+          - platform: Windows x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            bundle: nsis
     steps:
       - uses: actions/checkout@v7
         with:
@@ -28,5 +40,5 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: cargo test --manifest-path src-tauri/Cargo.toml --locked
-      - name: Build Apple silicon app
-        run: npm run tauri -- build --ci --target aarch64-apple-darwin --bundles app --no-sign -- --locked
+      - name: Build desktop bundle
+        run: npm run tauri -- build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} --no-sign -- --locked

@@ -5,7 +5,9 @@ repo="$GITHUB_REPOSITORY"
 version="$SKETCH_RELEASE_VERSION"
 tag="v$version"
 assets="$RUNNER_TEMP/sketch-release"
-files=(Sketch-macos-arm64.dmg Sketch.app.tar.gz Sketch.app.tar.gz.sig latest.json SHA256SUMS)
+macos_files=(Sketch-macos-arm64.dmg Sketch.app.tar.gz Sketch.app.tar.gz.sig)
+windows_files=(Sketch-windows-x64-setup.exe Sketch-windows-x64-setup.exe.sig)
+files=("${macos_files[@]}" "${windows_files[@]}" latest.json SHA256SUMS)
 
 if [[ ! "$version" =~ ^0\.1\.(0|[1-9][0-9]*)$ ]]; then
   echo "Invalid release version: $version" >&2
@@ -22,14 +24,34 @@ trap 'rm -rf "$work"' EXIT
 
 jq -er '.plugins.updater.pubkey' src-tauri/tauri.conf.json | base64 --decode > "$work/updater.pub"
 cd "$assets"
-sha256sum --check --strict SHA256SUMS
-base64 --decode < Sketch.app.tar.gz.sig > "$work/Sketch.app.tar.gz.minisig"
-minisign -Vm Sketch.app.tar.gz -p "$work/updater.pub" -x "$work/Sketch.app.tar.gz.minisig"
-jq -e --arg version "$version" \
-  --arg url "https://github.com/$repo/releases/download/$tag/Sketch.app.tar.gz" \
-  --rawfile signature Sketch.app.tar.gz.sig \
-  '.version == $version and .platforms["darwin-aarch64"] == {url: $url, signature: ($signature | rtrimstr("\n"))}' \
-  latest.json > /dev/null
+for platform in macos windows; do
+  (cd "$platform" && sha256sum --check --strict SHA256SUMS)
+done
+cp -- "${macos_files[@]/#/macos/}" "${windows_files[@]/#/windows/}" .
+
+for update in Sketch.app.tar.gz Sketch-windows-x64-setup.exe; do
+  tr -d '\r\n' < "$update.sig" | base64 --decode > "$work/update.minisig"
+  minisign -Vm "$update" -p "$work/updater.pub" -x "$work/update.minisig"
+done
+
+jq -n --arg version "$version" \
+  --arg base "https://github.com/$repo/releases/download/$tag" \
+  --rawfile macos_signature Sketch.app.tar.gz.sig \
+  --rawfile windows_signature Sketch-windows-x64-setup.exe.sig \
+  '{
+    version: $version,
+    platforms: {
+      "darwin-aarch64": {
+        url: ($base + "/Sketch.app.tar.gz"),
+        signature: ($macos_signature | gsub("[\r\n]"; ""))
+      },
+      "windows-x86_64": {
+        url: ($base + "/Sketch-windows-x64-setup.exe"),
+        signature: ($windows_signature | gsub("[\r\n]"; ""))
+      }
+    }
+  }' > latest.json
+sha256sum "${macos_files[@]}" "${windows_files[@]}" latest.json > SHA256SUMS
 
 tag_sha=$(gh api "repos/$repo/git/matching-refs/tags/$tag" \
   --jq ".[] | select(.ref == \"refs/tags/$tag\") | .object.sha")

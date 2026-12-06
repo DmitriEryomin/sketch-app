@@ -1,4 +1,4 @@
-name: macOS release
+name: Desktop release
 
 on:
   push:
@@ -8,15 +8,27 @@ permissions:
   contents: read
 
 jobs:
-  package:
+  version:
     if: github.repository == 'DmitriEryomin/sketch-app'
+    name: Set release version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - id: version
+        shell: bash
+        run: printf 'version=0.1.%s\n' "$((GITHUB_RUN_NUMBER - 1))" >> "$GITHUB_OUTPUT"
+
+  package-macos:
+    needs: version
     name: Test and package Apple silicon release
     runs-on: macos-15
     timeout-minutes: 120
     environment: macos-release
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
-      version: ${{ steps.package.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -29,8 +41,8 @@ jobs:
       - run: npm test
       - run: cargo test --manifest-path src-tauri/Cargo.toml --locked
       - name: Sign, notarize, and collect release assets
-        id: package
         env:
+          SKETCH_RELEASE_VERSION: ${{ needs.version.outputs.version }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
@@ -42,7 +54,57 @@ jobs:
       - uses: actions/upload-artifact@v7
         id: upload
         with:
-          name: macos-release-${{ steps.package.outputs.version }}
+          name: macos-release-${{ needs.version.outputs.version }}
+          path: ${{ runner.temp }}/sketch-release/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+          overwrite: true
+
+  package-windows:
+    needs: version
+    name: Test and package Windows x64 release
+    runs-on: windows-2025
+    timeout-minutes: 60
+    environment: windows-release
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm test
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+      - uses: microsoft/setup-WinAppCli@9288bd0729bd3f71e2ed1b9eb247dc91470b824e # v0.3.0
+        with:
+          version: v0.8.0
+      - name: Authenticate to Azure Artifact Signing
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Build and verify the Windows installer
+        env:
+          SKETCH_RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: ./.github/scripts/package-windows.ps1
+      - uses: actions/upload-artifact@v7
+        id: upload
+        with:
+          name: windows-release-${{ needs.version.outputs.version }}
           path: ${{ runner.temp }}/sketch-release/
           if-no-files-found: error
           compression-level: 0
@@ -51,13 +113,13 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    needs: package
+    needs: [version, package-macos, package-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: write
     concurrency:
-      group: macos-release-publish
+      group: desktop-release-publish
       queue: max
     steps:
       - uses: actions/checkout@v7
@@ -65,8 +127,12 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v7
         with:
-          artifact-ids: ${{ needs.package.outputs.artifact-id }}
-          path: ${{ runner.temp }}/sketch-release
+          artifact-ids: ${{ needs.package-macos.outputs.artifact-id }}
+          path: ${{ runner.temp }}/sketch-release/macos
+      - uses: actions/download-artifact@v7
+        with:
+          artifact-ids: ${{ needs.package-windows.outputs.artifact-id }}
+          path: ${{ runner.temp }}/sketch-release/windows
       - name: Install updater signature verifier
         run: |
           sudo apt-get update
@@ -74,5 +140,5 @@ jobs:
       - name: Verify the updater signature and publish
         env:
           GH_TOKEN: ${{ github.token }}
-          SKETCH_RELEASE_VERSION: ${{ needs.package.outputs.version }}
+          SKETCH_RELEASE_VERSION: ${{ needs.version.outputs.version }}
         run: bash .github/scripts/publish-release.sh

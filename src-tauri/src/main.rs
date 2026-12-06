@@ -10,7 +10,10 @@ use tauri_plugin_dialog::DialogExt;
 
 #[cfg(target_os = "macos")]
 mod tablet;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(windows, target_arch = "x86_64")
+))]
 mod updates;
 
 #[tauri::command]
@@ -87,21 +90,40 @@ async fn save_project(
     Ok(path.file_name().map(|name| name.to_string_lossy().into_owned()))
 }
 
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(windows, target_arch = "x86_64")
+))]
+fn add_update_menu_item(app: &AppHandle, menu: &Menu<tauri::Wry>) -> tauri::Result<()> {
+    if !updates::supported() {
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    let destination = menu.items()?.into_iter().next();
+    #[cfg(windows)]
+    let destination = menu.get(tauri::menu::HELP_SUBMENU_ID);
+
+    if let Some(MenuItemKind::Submenu(submenu)) = destination {
+        let check = MenuItem::with_id(
+            app,
+            "check-for-updates",
+            "Check for Updates…",
+            true,
+            None::<&str>,
+        )?;
+        submenu.insert(&check, 1)?;
+    }
+    Ok(())
+}
+
 fn app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let menu = Menu::default(app)?;
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if updates::supported() {
-        if let Some(MenuItemKind::Submenu(sketch_menu)) = menu.items()?.first() {
-            let check = MenuItem::with_id(
-                app,
-                "check-for-updates",
-                "Check for Updates…",
-                true,
-                None::<&str>,
-            )?;
-            sketch_menu.insert(&check, 1)?;
-        }
-    }
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(windows, target_arch = "x86_64")
+    ))]
+    add_update_menu_item(app, &menu)?;
     let new = MenuItem::with_id(app, "project-new", "New", true, Some("CmdOrCtrl+N"))?;
     let open = MenuItem::with_id(app, "project-open", "Open…", true, Some("CmdOrCtrl+O"))?;
     let save = MenuItem::with_id(app, "project-save", "Save…", true, Some("CmdOrCtrl+S"))?;
@@ -123,7 +145,10 @@ fn app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 
 fn main() {
     let builder = tauri::Builder::default();
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(windows, target_arch = "x86_64")
+    ))]
     let builder = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates::PendingUpdate::default());
@@ -149,9 +174,15 @@ fn main() {
             open_project,
             save_project,
             native_pointer_available,
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            #[cfg(any(
+                all(target_os = "macos", target_arch = "aarch64"),
+                all(windows, target_arch = "x86_64")
+            ))]
             updates::check_update,
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            #[cfg(any(
+                all(target_os = "macos", target_arch = "aarch64"),
+                all(windows, target_arch = "x86_64")
+            ))]
             updates::install_update,
         ])
         .build(tauri::generate_context!())

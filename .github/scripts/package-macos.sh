@@ -9,12 +9,12 @@ for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY APPLE_API
   fi
 done
 
-if [[ ! "${GITHUB_RUN_NUMBER:-}" =~ ^[1-9][0-9]*$ ]]; then
-  echo 'Missing a valid delivery workflow run number.' >&2
+if [[ ! "${SKETCH_RELEASE_VERSION:-}" =~ ^0\.1\.(0|[1-9][0-9]*)$ ]]; then
+  echo 'Missing a valid desktop release version.' >&2
   exit 1
 fi
 
-version="0.1.$((GITHUB_RUN_NUMBER - 1))"
+version="$SKETCH_RELEASE_VERSION"
 target=aarch64-apple-darwin
 bundle="src-tauri/target/$target/release/bundle"
 app="$bundle/macos/Sketch.app"
@@ -56,12 +56,5 @@ cp "$app.tar.gz.sig" "$assets/Sketch.app.tar.gz.sig"
 
 (
   cd "$assets"
-  jq -n --arg version "$version" \
-    --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/Sketch.app.tar.gz" \
-    --rawfile signature Sketch.app.tar.gz.sig \
-    '{version: $version, platforms: {"darwin-aarch64": {url: $url, signature: ($signature | rtrimstr("\n"))}}}' \
-    > latest.json
-  shasum -a 256 Sketch-macos-arm64.dmg Sketch.app.tar.gz Sketch.app.tar.gz.sig latest.json > SHA256SUMS
+  shasum -a 256 Sketch-macos-arm64.dmg Sketch.app.tar.gz Sketch.app.tar.gz.sig > SHA256SUMS
 )
-
-printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"

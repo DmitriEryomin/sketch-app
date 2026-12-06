@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sketch</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Sketch</h1>
+    <div class="group" role="group" aria-label="Project">
+      <button id="new" disabled>New</button>
+      <button id="open" disabled>Open</button>
+      <button id="save" disabled>Save As</button>
+      <input id="file" type="file" accept=".sk,.json,application/json" hidden>
+    </div>
+    <output id="status" role="status"></output>
+  </header>
+  <main>
+    <div class="toolbar" aria-label="Drawing controls">
+      <div id="tools" class="group" role="group" aria-label="Drawing tools">
+        <button data-tool="brush" aria-pressed="false">Brush</button>
+        <button data-tool="pen" aria-pressed="false">Pen</button>
+        <button data-tool="pencil" aria-pressed="true">Pencil</button>
+        <button data-tool="eraser" aria-pressed="false">Eraser</button>
+      </div>
+      <div id="colors" class="group" role="group" aria-label="Ink color">
+        <button data-color="black" aria-pressed="true"><span class="swatch"></span>Black</button>
+        <button data-color="sepia" aria-pressed="false"><span class="swatch"></span>Sepia</button>
+      </div>
+      <label id="grade-control">Grade <select id="grade"></select></label>
+      <label>Thickness <input id="thickness" type="range" min="1" max="80"><output id="thickness-value" for="thickness"></output></label>
+      <label id="opacity-control">Opacity <input id="opacity" type="range" min="1" max="100"><output id="opacity-value" for="opacity"></output></label>
+    </div>
+    <div id="surface">
+      <canvas id="canvas" aria-label="Sketch canvas" aria-describedby="canvas-help">Your browser needs Canvas 2D to draw.</canvas>
+    </div>
+    <footer>
+      <span id="canvas-help">Space-drag to pan · Scroll to zoom</span>
+      <button id="zoom" aria-label="Reset zoom and position" title="Reset zoom and position">100%</button>
+    </footer>
+  </main>
+</body>
+</html>
